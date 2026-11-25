@@ -1,8 +1,8 @@
 # 边缘录像卷回收台（edge-rollover）
 
 Flask 实现的边缘录像卷回收页。录像写入**三份等容量的本地分区镜像**，其中始终
-保留**一份作为周转区**；网页支持追加短录像、下载、标记留存、封区回收，并保证
-在途下载读完原字节后才清空旧区。
+保留**一份作为周转区**；网页支持追加短录像（**新上传先做分块无损压缩，压缩后
+更小才采用**）、下载、标记留存、封区回收，并保证在途下载读完原字节后才清空旧区。
 
 ## 1. 模型与状态机
 
@@ -23,12 +23,39 @@ Flask 实现的边缘录像卷回收页。录像写入**三份等容量的本地
 - `draining`：搬移完成，未留存片段停止接受新下载，等待在途下载结束；
 - `idle`：已清空的周转分区，留给下次周转。
 
+## 1.5 分块无损压缩（ERV1）
+
+新上传的录像先落到分区外的暂存目录（`.spool`，不占分区容量）并回读校验，然后
+按 `COMPRESSION_BLOCK_SIZE`（默认 1 MiB）切块、每块用独立 raw-deflate 流无损
+压缩成 **ERV1 容器**：
+
+- **压缩后的文件严格更小才采用**（`storage_format=erv1`）；不可压缩/压缩无收益
+  的录像原样保存（`storage_format=raw`），分区上始终只有一个最终文件；
+- 容器内含 32 字节定长头、独立压缩数据块和尾部索引（每块记录容器内偏移、压缩
+  长度、原始长度）。取 Range 时由逻辑偏移换算块号，**只 seek/read 并解压覆盖
+  该区间的块**，不触碰无关块；
+- 下载与 Range 对客户端完全透明：响应长度、`Content-Range`、字节内容一律以
+  **原录像**的长度和字节为准（`size`=原始大小，`stored_size`=保存文件大小）；
+- 分区卡片的录像占用、回收搬入的容量预检与搬移写入量，全部按**保存文件大小**
+  （`stored_size`，压缩后）计算。因此只要上传本身符合服务端大小限制
+  （`MAX_CONTENT_LENGTH`，默认等于分区容量），即使原录像大于分区余量，
+  **压缩文件放得下就能入库**；
+- 回收搬移按保存形态原样复制（压缩录像保持 erv1，不解压、不重压缩），用存储
+  文件自身的 sha256 校验；搬移失败只清理 `.part`，源文件与原链接始终可用。
+- 旧版数据库启动时自动加列迁移：历史录像按 `raw` 处理，`stored_size=size`。
+
 ## 2. 关键语义（与需求逐条对应）
 
 | 需求 | 实现 |
 | --- | --- |
-| 追加短录像 | `POST /api/recordings`，流式落盘到 active 分区，sha256 + 回读校验，容量不足拒绝且无半截文件 |
-| 下载 / 标记留存 | 下载支持 Range；标记只改元数据，任意状态可操作 |
+| 新录像分块无损压缩，压缩后更小才采用 | 暂存回读 → ERV1 分块压缩 + 全量解压校验 → 严格更小时入库，否则原样 raw 保存 |
+| 原录像超余量但压缩放得下即可入库 | 容量复核按 `stored_size`；上传请求仍受 `MAX_CONTENT_LENGTH` 原有限制 |
+| 占用/搬入容量按保存文件大小算 | `partition_used_bytes` 与回收预检均汇总 `stored_size`（压缩后字节） |
+| 整段与 Range 以原录像长度和字节为准 | 下载响应按 `recordings.size` 输出，erv1 经按块解压还原原字节，raw 直读 |
+| 压缩 Range 只读覆盖区间的块 | 尾部索引把逻辑偏移映射到块，仅读取/解压覆盖该区间的压缩块 |
+| 压缩录像按压缩格式搬移，失败原链接仍可取回 | 搬移原样复制 erv1 容器并校验存储哈希；失败只删 `.part`，源文件只读不删 |
+| 追加短录像 | `POST /api/recordings`，暂存落盘 sha256 + 回读校验，容量不足拒绝且无半截文件 |
+| 下载 / 标记留存 | 下载支持 Range（响应头带 `X-Storage-Format`）；标记只改元数据，任意状态可操作 |
 | 封区后发起回收 | `seal` 先提升周转分区为新写入区，再对旧区 `recycle` |
 | 标记片段全搬到周转区后，原链接从新位置取录像 | 逐文件 `复制→哈希校验→原子 rename→切换 current_partition`，录像 ID 不变，下载链接不变，服务端自动指向新位置 |
 | 其余片段停止接受新下载 | recycling/draining 分区上未留存片段的新下载请求返回 409 |
@@ -43,14 +70,15 @@ Flask 实现的边缘录像卷回收页。录像写入**三份等容量的本地
 ```
 edge-rollover/
 ├── app/
-│   ├── config.py        # 环境变量配置
-│   ├── db.py            # SQLite 元数据（分区/录像/下载会话/事件日志）
-│   ├── storage.py       # 文件落盘、哈希校验、搬移、staging 隔离、故障注入
+│   ├── config.py        # 环境变量配置（含压缩块大小/级别、暂存目录）
+│   ├── compression.py   # ERV1 分块无损压缩容器：压缩/校验/按块区间解压
+│   ├── db.py            # SQLite 元数据（分区/录像/下载会话/事件日志，含旧库迁移）
+│   ├── storage.py       # 暂存、压缩入库、哈希校验、搬移、staging 隔离、故障注入
 │   ├── service.py       # 分区状态机与全部业务规则
-│   ├── web.py           # Flask 路由与流式下载
+│   ├── web.py           # Flask 路由与流式下载（raw 直读 / erv1 按块解压）
 │   ├── templates/index.html
 │   └── static/style.css
-├── tests/e2e_test.py    # 端到端验收（36 项断言，含两个强制场景）
+├── tests/e2e_test.py    # 端到端验收（58 项断言，含小余量上传/跨块下载/搬移失败）
 ├── docker/entrypoint.d/10-partitions.sh  # loop 镜像初始化/目录降级
 ├── Dockerfile
 ├── docker-compose.yml
@@ -77,7 +105,8 @@ docker compose up -d --build
 ```bash
 pip install -r requirements.txt
 DATA_DIR=./data DB_PATH=./data/meta.db \
-PARTITION_CAPACITY=$((64*1024*1024)) ENABLE_TEST_HOOKS=1 \
+PARTITION_CAPACITY=$((64*1024*1024)) COMPRESSION_BLOCK_SIZE=$((1024*1024)) \
+COMPRESSION_LEVEL=6 ENABLE_TEST_HOOKS=1 \
 python run.py
 ```
 
@@ -87,9 +116,9 @@ python run.py
 | --- | --- | --- |
 | GET | `/` | 管理页面 |
 | GET | `/api/overview` | 分区/录像/下载/事件总览 |
-| POST | `/api/recordings` | multipart 上传（字段 `file`，可选 `retained/size/sha256`） |
+| POST | `/api/recordings` | multipart 上传（字段 `file`，可选 `retained/size/sha256`）；服务端自动分块压缩 |
 | POST | `/api/recordings/<rid>/retained` | 标记/取消留存 `{"retained": true}` |
-| GET | `/api/recordings/<rid>/download` | 下载（支持 Range，响应头带 `X-Download-Token`、`X-Source-Partition`） |
+| GET | `/api/recordings/<rid>/download` | 下载（支持 Range，响应头带 `X-Download-Token`、`X-Source-Partition`、`X-Storage-Format`） |
 | POST | `/api/partitions/seal` | 封区并提升周转分区 |
 | POST | `/api/partitions/<pid>/recycle` | 发起/重试回收 |
 | POST | `/api/partitions/<pid>/cleanup` | 失败后清理周转区并回滚 |
@@ -106,15 +135,22 @@ python run.py
 BASE_URL=http://127.0.0.1:8080 python -I tests/e2e_test.py
 ```
 
-覆盖：上传/容量/Range/标记、封区轮转、**下载中回收**（慢速下载未结束分区不
-清空、结束后自动排空）、链接切换、未留存片段拒绝新下载、**搬移失败**（原文件
-可用、清理回滚、幂等重试）、两轮周转闭环。另有多文件部分搬移失败的补充场景。
+覆盖：上传/压缩采用（erv1/raw 双路径）/容量按保存大小记账/Range/标记、
+**小余量上传**（原录像大于分区余量、压缩后放得下即入库，不可压缩则拒绝且无
+残留）、**跨块下载**（块内/跨块边界/单字节/末块 Range 与搬移后链接切换）、
+封区轮转、**下载中回收**（慢速下载未结束分区不清空、结束后自动排空）、
+**搬移失败**（压缩录像失败后原链接仍可整段/Range 取回、清理回滚、幂等重试）、
+两轮周转闭环，以及旧版数据库的加列迁移。
 
 ## 7. 已知限制 / 未完成项
 
-- 本机环境无 Docker 守护进程，未实际执行 `docker compose build`；Dockerfile、
-  compose 与 entrypoint 仅做了 shell 语法检查，loop 挂载路径需在有特权的
-  Docker 上首跑确认。
+- 本机环境无 Docker 守护进程，未实际执行 `docker compose build`；已用 venv 本地
+  跑通全部 e2e 验收（58 项断言），Dockerfile、compose 与 entrypoint 仅做了配置
+  与 shell 语法层面的核对，loop 挂载路径需在有特权的 Docker 上首跑确认。
+- 压缩为单线程 zlib（raw deflate），大录像上传耗时与 CPU 正相关；未接入 zstd/
+  多线程压缩。ERV1 为自定义容器，本仓库外的工具无法直接识别，需经下载接口还原。
+- 暂存目录与数据卷同盘但在三个分区之外，瞬时占用约为“原录像 + 压缩容器”，
+  未做全局暂存配额；并发上传很多时需关注卷的整体剩余空间。
 - 使用 Flask 内置 WSGI 服务器（多线程），适合边缘单机小规模场景；高并发部署
   应换 waitress/gunicorn，多进程需改用文件锁/外部锁。
 - 容量记账基于元数据 + 目录扫描，未做磁盘 inode 配额；loop 镜像本身有 ext4

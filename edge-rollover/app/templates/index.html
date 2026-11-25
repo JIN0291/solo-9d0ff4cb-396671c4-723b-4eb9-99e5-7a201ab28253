@@ -41,11 +41,12 @@
   <h2>录像清单</h2>
   <table>
     <thead><tr>
-      <th>ID / 文件名</th><th>大小</th><th>留存</th><th>源分区 → 现分区</th>
+      <th>ID / 文件名</th><th>原始大小 / 保存大小</th><th>格式</th><th>留存</th><th>源分区 → 现分区</th>
       <th>状态</th><th>操作</th>
     </tr></thead>
     <tbody id="recs"></tbody>
   </table>
+  <div class="hint">新上传录像先做分块无损压缩，仅当压缩文件更小时才采用；下载与 Range 均以原录像长度和字节为准。</div>
 </section>
 
 <section>
@@ -119,7 +120,7 @@ async function render() {
     return `<div class="card state-${p.state}">
       <div class="card-head"><b>${p.id}</b><span class="badge">${STATE_LABEL[p.state]||p.state}</span></div>
       <div class="bar"><div style="width:${pct}%"></div></div>
-      <div class="small">已用 ${fmtSize(p.used)} / ${fmtSize(p.capacity)}（${pct}%）</div>
+      <div class="small">已用 ${fmtSize(p.used)} / ${fmtSize(p.capacity)}（${pct}%，按保存文件大小）</div>
       <div class="small">录像 ${p.recording_count} 个 · 在途下载 ${p.active_downloads} 个</div>
       ${p.last_error ? `<div class="err small">错误：${esc(p.last_error)}</div>` : ''}
       <div class="row wrap actions">${actions.join('')}</div>
@@ -129,7 +130,8 @@ async function render() {
   document.getElementById('recs').innerHTML = ov.recordings.map(r => `
     <tr>
       <td><code>${esc(r.id)}</code><br><span class="small">${esc(r.filename)}</span></td>
-      <td>${fmtSize(r.size)}</td>
+      <td>${fmtSize(r.size)}<br><span class="small">保存 ${fmtSize(r.stored_size)}</span></td>
+      <td>${r.storage_format === 'erv1' ? 'ERV1 分块压缩' : '原样 raw'}</td>
       <td>${r.retained ? '✔ 留存' : '—'}</td>
       <td>${esc(r.source_partition)} → <b>${esc(r.current_partition)}</b></td>
       <td>${r.state === 'moved' ? '已搬移（链接已切换）' : '正常'}</td>
@@ -138,7 +140,7 @@ async function render() {
         <button class="ghost" onclick="toggleRetain('${esc(r.id)}', ${r.retained ? 0 : 1})">
           ${r.retained ? '取消留存' : '标记留存'}</button>
       </td>
-    </tr>`).join('') || '<tr><td colspan="6" class="small">暂无录像</td></tr>';
+    </tr>`).join('') || '<tr><td colspan="7" class="small">暂无录像</td></tr>';
 
   const dl = ov.active_downloads.map(d =>
     `<div>● ${esc(d.token)} rec=${esc(d.recording_id)} 分区=${esc(d.partition_id)} 起于 ${fmtTime(d.started_at)}</div>`);

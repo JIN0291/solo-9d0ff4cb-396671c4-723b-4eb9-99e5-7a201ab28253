@@ -2,13 +2,12 @@
 """Flask 路由：录像管理页 + JSON API。"""
 from __future__ import annotations
 
-import os
 import time
 
 from flask import (Flask, Response, jsonify, render_template, request,
                    stream_with_context)
 
-from . import db, service, storage
+from . import compression, db, service, storage
 from .config import Config
 
 
@@ -55,17 +54,13 @@ def create_app() -> Flask:
         return jsonify(rec)
 
     # ---------------- 下载 ----------------
-    def _stream_file(path: str, token: str, partition_id: str,
-                     start: int = 0, end: int | None = None,
-                     delay: float = 0.0):
-        """分块流式输出，全程登记为该分区上的活动下载。
+    def _stream_raw(path: str, token: str, start: int, end: int,
+                    delay: float):
+        """普通文件分块流式输出，全程登记为该分区上的活动下载。
 
         客户端中途断开也会被 finally 捕获，登记为 interrupted；
         已读完的字节照常计数。
         """
-        file_size = os.path.getsize(path)
-        if end is None or end >= file_size:
-            end = file_size - 1
         remaining = end - start + 1
 
         def generate():
@@ -86,6 +81,33 @@ def create_app() -> Flask:
                 db.finish_download(token, sent, status)
         return generate()
 
+    def _stream_compressed(path: str, token: str, start: int, end: int,
+                           delay: float):
+        """压缩录像：只读取并解压覆盖 [start, end] 的数据块后流式输出。
+
+        产出的逻辑字节与原录像对应区间逐字节一致；块之外的容器数据
+        既不读取也不解压。
+        """
+        remaining = end - start + 1
+
+        def generate():
+            sent = 0
+            try:
+                reader = compression.CompressedRecording(path)
+                for chunk in reader.iter_range(start, end):
+                    if sent + len(chunk) > remaining:
+                        chunk = chunk[:remaining - sent]
+                    if not chunk:
+                        continue
+                    yield chunk
+                    sent += len(chunk)
+                    if delay:
+                        time.sleep(delay)
+            finally:
+                status = "finished" if sent >= remaining else "interrupted"
+                db.finish_download(token, sent, status)
+        return generate()
+
     @app.get("/api/recordings/<rid>/download")
     def api_download(rid):
         try:
@@ -93,7 +115,8 @@ def create_app() -> Flask:
         except service.ServiceError as exc:
             return jsonify({"error": str(exc)}), 409
 
-        file_size = os.path.getsize(path)
+        # 对外一切长度/区间都以原录像的逻辑大小为准（压缩对客户端透明）
+        file_size = rec["size"]
         range_header = request.headers.get("Range")
         start, end = 0, file_size - 1
         status_code = 200
@@ -118,7 +141,11 @@ def create_app() -> Flask:
         if Config.ENABLE_TEST_HOOKS:
             delay = request.args.get("slow", default=0.0, type=float)
 
-        generator = _stream_file(path, token, part["id"], start, end, delay)
+        is_erv1 = rec["storage_format"] == compression.FORMAT_ERV1
+        if is_erv1:
+            generator = _stream_compressed(path, token, start, end, delay)
+        else:
+            generator = _stream_raw(path, token, start, end, delay)
         resp = Response(
             stream_with_context(generator),
             status=status_code,
@@ -131,6 +158,7 @@ def create_app() -> Flask:
         resp.headers["Accept-Ranges"] = "bytes"
         resp.headers["X-Download-Token"] = token
         resp.headers["X-Source-Partition"] = part["id"]
+        resp.headers["X-Storage-Format"] = rec["storage_format"]
         if status_code == 206:
             resp.headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
             resp.headers["Content-Length"] = str(end - start + 1)

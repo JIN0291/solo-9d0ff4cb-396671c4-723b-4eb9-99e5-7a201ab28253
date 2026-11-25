@@ -14,6 +14,9 @@ services:
       PARTITION_COUNT: "3"
       ENABLE_TEST_HOOKS: "1"                  # 验收测试用；生产置 0
       DRAIN_POLL_INTERVAL: "2"
+      # 新上传录像的分块无损压缩：块大小与 zlib 级别（1-9，越大压得越小越慢）
+      COMPRESSION_BLOCK_SIZE: "1048576"       # 1 MiB / 块，Range 按块解压
+      COMPRESSION_LEVEL: "6"
       USE_LOOP_IMAGES: "1"                    # 无特权环境置 0 即降级为目录
     volumes:
       - rollover-data:/data

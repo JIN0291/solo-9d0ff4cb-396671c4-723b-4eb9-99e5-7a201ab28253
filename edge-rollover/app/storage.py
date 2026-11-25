@@ -15,7 +15,11 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import tempfile
 from typing import Optional
+
+from . import compression
+from .config import Config
 
 CHUNK = 1024 * 1024  # 1 MiB
 
@@ -75,6 +79,13 @@ def ensure_partition_dirs(mount_path: str) -> None:
         os.makedirs(os.path.join(mount_path, sub), exist_ok=True)
 
 
+def ensure_spool_dir() -> str:
+    """上传暂存目录：位于三个分区之外，不计入分区容量。"""
+    d = Config.SPOOL_DIR
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -86,16 +97,18 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def save_upload(mount_path: str, rid: str, stream, declared_size: int,
-                declared_sha256: Optional[str]) -> tuple[int, str, str]:
-    """流式保存上传，落盘后回读校验大小与 sha256。返回 (size, sha256, relpath)。"""
-    ensure_partition_dirs(mount_path)
-    final = rec_path(mount_path, rid)
-    tmp = final + ".uploading"
+def spool_upload(stream, declared_size: int, declared_sha256: Optional[str]
+                 ) -> tuple[str, int, str]:
+    """流式把上传内容落到暂存目录，回读校验大小与 sha256。
+
+    返回 (spool_path, size, sha256)。调用方结束后必须调用 remove_spool 清理。
+    """
+    spool_dir = ensure_spool_dir()
+    fd, spool_path = tempfile.mkstemp(prefix="up-", suffix=".spool", dir=spool_dir)
     h = hashlib.sha256()
     size = 0
     try:
-        with open(tmp, "wb") as out:
+        with os.fdopen(fd, "wb") as out:
             while True:
                 buf = stream.read(CHUNK)
                 if not buf:
@@ -103,27 +116,92 @@ def save_upload(mount_path: str, rid: str, stream, declared_size: int,
                 out.write(buf)
                 h.update(buf)
                 size += len(buf)
-        os.replace(tmp, final)
+        digest = h.hexdigest()
+        if declared_size is not None and size != declared_size:
+            raise IOError(f"上传大小不符: 声明 {declared_size}，实得 {size}")
+        if declared_sha256 and digest != declared_sha256:
+            raise IOError("上传 sha256 校验失败")
+        if sha256_file(spool_path) != digest:
+            raise IOError("暂存落盘后回读校验失败")
+        return spool_path, size, digest
     except BaseException:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        remove_spool(spool_path)
         raise
 
-    digest = h.hexdigest()
-    if declared_size is not None and size != declared_size:
-        os.remove(final)
-        raise IOError(f"上传大小不符: 声明 {declared_size}，实得 {size}")
-    if declared_sha256 and digest != declared_sha256:
-        os.remove(final)
-        raise IOError("上传 sha256 校验失败")
-    # 回读复核（防止半截写入被当成完整文件）
-    if sha256_file(final) != digest:
-        os.remove(final)
-        raise IOError("落盘后回读校验失败")
-    return size, digest, relpath_for(rid, "recordings")
+
+def remove_spool(spool_path: str) -> None:
+    try:
+        if spool_path and os.path.exists(spool_path):
+            os.remove(spool_path)
+    except OSError:
+        pass
+
+
+def commit_upload(spool_path: str, mount_path: str, rid: str,
+                  original_size: int, original_sha256: str
+                  ) -> tuple[str, int, str, str, str]:
+    """对暂存的原录像做分块无损压缩，决定入库形态并原子落到分区。
+
+    规则：
+    - 压缩后容器严格小于原文件才采用压缩（格式 erv1），否则原样保存（raw）；
+    - 压缩容器必须通过全量解压回读（还原字节的 sha256 == 原 sha256）；
+    - 最终只在分区上保留一个文件，临时文件全部清理。
+
+    返回 (relpath, stored_size, storage_format, stored_sha256, original_size)。
+    """
+    ensure_partition_dirs(mount_path)
+    final = rec_path(mount_path, rid)
+    comp_tmp = final + ".compressing"
+    try:
+        comp_size, comp_digest = None, None
+        try:
+            _orig, comp_size, comp_digest = compression.compress_file(
+                spool_path, comp_tmp,
+                Config.COMPRESSION_BLOCK_SIZE, Config.COMPRESSION_LEVEL
+            )
+            # 解压回读必须逐字节还原原录像
+            compression.verify_container(comp_tmp, original_size, original_sha256)
+        except compression.CompressionError as exc:
+            # 压缩容器自身损坏：不当作“原样保存”的理由，直接失败，避免落半截文件
+            raise IOError(f"分块压缩校验失败: {exc}") from exc
+
+        if comp_size is not None and comp_size < original_size:
+            # 压缩后更小才采用
+            os.replace(comp_tmp, final)
+            fmt = compression.FORMAT_ERV1
+            stored_size, stored_digest = comp_size, comp_digest
+        else:
+            # 压缩没有收益：丢弃容器，原样保存原录像
+            if os.path.exists(comp_tmp):
+                os.remove(comp_tmp)
+            shutil.copyfile(spool_path, final)
+            if os.path.getsize(final) != original_size:
+                raise IOError("原样保存后大小不符")
+            if sha256_file(final) != original_sha256:
+                raise IOError("原样保存后回读校验失败")
+            fmt = compression.FORMAT_RAW
+            stored_size, stored_digest = original_size, original_sha256
+
+        return relpath_for(rid, "recordings"), stored_size, fmt, stored_digest, \
+            original_size
+    except BaseException:
+        for p in (comp_tmp, final):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        raise
+
+
+def remove_committed(mount_path: str, relpath: str) -> None:
+    """容量复核拒绝时删除已落盘文件。"""
+    p = abs_path(mount_path, relpath)
+    try:
+        if os.path.isfile(p):
+            os.remove(p)
+    except OSError:
+        pass
 
 
 def copy_with_verify(src: str, dst_tmp: str, expected_size: int,
@@ -219,16 +297,20 @@ def wipe_partition(mount_path: str) -> None:
 
 
 def free_bytes(mount_path: str, capacity: int) -> int:
-    """按元数据记账的剩余容量（同时参考文件系统真实剩余空间，取较小值）。"""
+    """按元数据记账的剩余容量（同时参考文件系统真实剩余空间，取较小值）。
+
+    目录扫描递归覆盖 staging 下按源分区隔离的嵌套目录与各类临时文件。
+    """
     used = 0
     for sub in ("recordings", "staging", "moved"):
         d = os.path.join(mount_path, sub)
         if not os.path.isdir(d):
             continue
-        for name in os.listdir(d):
-            p = os.path.join(d, name)
-            if os.path.isfile(p):
-                used += os.path.getsize(p)
+        for root, _dirs, files in os.walk(d):
+            for name in files:
+                p = os.path.join(root, name)
+                if os.path.isfile(p):
+                    used += os.path.getsize(p)
     st = os.statvfs(mount_path)
     fs_free = st.f_bavail * st.f_frsize
     return max(0, min(capacity - used, fs_free))

@@ -21,6 +21,13 @@ class Config:
     # SQLite 元数据库（放在数据根目录之外的状态卷上）
     DB_PATH = os.environ.get("DB_PATH", os.path.join(DATA_DIR, "meta.db"))
 
+    # 上传录像先落到暂存目录（不计入任何分区容量），完成分块压缩后再入库
+    SPOOL_DIR = os.environ.get("SPOOL_DIR", os.path.join(DATA_DIR, ".spool"))
+
+    # 分块无损压缩：块大小（每块独立压缩，Range 按块解压）与 zlib 级别（1-9）
+    COMPRESSION_BLOCK_SIZE = _int("COMPRESSION_BLOCK_SIZE", 1024 * 1024)
+    COMPRESSION_LEVEL = _int("COMPRESSION_LEVEL", 6)
+
     # 正在回收时，未标记片段是否直接拒绝新下载（True=拒绝，符合需求约定）
     BLOCK_UNMARKED_AFTER_RECYCLE = os.environ.get(
         "BLOCK_UNMARKED_AFTER_RECYCLE", "1"

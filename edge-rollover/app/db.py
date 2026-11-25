@@ -34,8 +34,11 @@ CREATE TABLE IF NOT EXISTS partitions (
 CREATE TABLE IF NOT EXISTS recordings (
     id                 TEXT PRIMARY KEY,
     filename           TEXT NOT NULL,
-    size               INTEGER NOT NULL,
-    sha256             TEXT NOT NULL,
+    size               INTEGER NOT NULL,          -- 原录像逻辑大小（下载/Range 以此为准）
+    stored_size        INTEGER NOT NULL,          -- 分区上实际保存文件的大小（容量记账以此为准）
+    storage_format     TEXT NOT NULL DEFAULT 'raw', -- raw / erv1（分块无损压缩容器）
+    sha256             TEXT NOT NULL,             -- 原录像字节 sha256
+    stored_sha256      TEXT NOT NULL DEFAULT '',  -- 保存文件自身的 sha256（搬移校验用）
     retained           INTEGER NOT NULL DEFAULT 0,
     source_partition   TEXT NOT NULL,
     current_partition  TEXT NOT NULL,
@@ -71,6 +74,28 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 """
 
 
+def _migrate_recordings(conn: sqlite3.Connection) -> None:
+    """旧版库（无压缩列）幂等加列：历史录像按原样保存处理。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(recordings)")}
+    if "stored_size" not in cols:
+        conn.execute(
+            "ALTER TABLE recordings ADD COLUMN stored_size INTEGER NOT NULL DEFAULT 0"
+        )
+        conn.execute("UPDATE recordings SET stored_size=size WHERE stored_size=0")
+    if "storage_format" not in cols:
+        conn.execute(
+            "ALTER TABLE recordings ADD COLUMN storage_format TEXT NOT NULL DEFAULT 'raw'"
+        )
+    if "stored_sha256" not in cols:
+        conn.execute(
+            "ALTER TABLE recordings ADD COLUMN stored_sha256 TEXT NOT NULL DEFAULT ''"
+        )
+        conn.execute(
+            "UPDATE recordings SET stored_sha256=sha256 WHERE stored_sha256=''"
+        )
+    conn.commit()
+
+
 def init_db(db_path: str) -> None:
     global _conn
     _conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
@@ -79,6 +104,7 @@ def init_db(db_path: str) -> None:
     _conn.execute("PRAGMA foreign_keys=ON")
     with _LOCK:
         _conn.executescript(SCHEMA)
+        _migrate_recordings(_conn)
         # 进程重启后，残留的 active 下载连接已随进程死亡，标记为 interrupted
         _conn.execute(
             "UPDATE downloads SET status='interrupted', ended_at=? "
@@ -179,14 +205,18 @@ def set_partition_error(pid: str, error: Optional[str]) -> None:
 
 def insert_recording(rec: dict[str, Any]) -> None:
     now = time.time()
+    stored_size = rec.get("stored_size", rec["size"])
+    storage_format = rec.get("storage_format", "raw")
+    stored_sha256 = rec.get("stored_sha256", rec["sha256"])
     with _LOCK:
         db().execute(
-            "INSERT INTO recordings(id, filename, size, sha256, retained, "
-            "source_partition, current_partition, relpath, state, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (rec["id"], rec["filename"], rec["size"], rec["sha256"],
-             int(rec.get("retained", False)), rec["source_partition"],
-             rec["current_partition"], rec["relpath"],
+            "INSERT INTO recordings(id, filename, size, stored_size, storage_format, "
+            "sha256, stored_sha256, retained, source_partition, current_partition, "
+            "relpath, state, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (rec["id"], rec["filename"], rec["size"], stored_size, storage_format,
+             rec["sha256"], stored_sha256, int(rec.get("retained", False)),
+             rec["source_partition"], rec["current_partition"], rec["relpath"],
              rec.get("state", "normal"), now, now),
         )
         db().commit()
@@ -299,9 +329,11 @@ def list_downloads(limit: int = 50) -> list[sqlite3.Row]:
 
 
 def partition_used_bytes(pid: str) -> int:
+    """分区录像占用：按保存文件大小（压缩后）汇总。"""
     with _LOCK:
         row = db().execute(
-            "SELECT COALESCE(SUM(size),0) AS s FROM recordings WHERE current_partition=?",
+            "SELECT COALESCE(SUM(stored_size),0) AS s FROM recordings "
+            "WHERE current_partition=?",
             (pid,),
         ).fetchone()
         return int(row["s"])

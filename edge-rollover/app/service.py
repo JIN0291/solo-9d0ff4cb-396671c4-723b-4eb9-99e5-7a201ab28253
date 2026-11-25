@@ -85,6 +85,11 @@ def overview() -> dict:
         "recordings": [dict(r) for r in db.list_recordings()],
         "active_downloads": [dict(d) for d in db.list_active_downloads()],
         "events": [dict(e) for e in db.list_events(80)],
+        "compression": {
+            "format": "erv1",
+            "block_size": Config.COMPRESSION_BLOCK_SIZE,
+            "level": Config.COMPRESSION_LEVEL,
+        },
         "failure": storage.failure_config() if Config.ENABLE_TEST_HOOKS else None,
     }
 
@@ -94,7 +99,13 @@ def overview() -> dict:
 def add_recording(filename: str, stream, declared_size: Optional[int] = None,
                   declared_sha256: Optional[str] = None,
                   retained: bool = False) -> dict:
-    """把一段短录像追加到当前 active 分区；容量不足直接拒绝，不落半截文件。"""
+    """把一段短录像追加到当前 active 分区。
+
+    流程：上传字节先落到分区外的暂存目录并回读校验 → 分块无损压缩，
+    仅当压缩文件严格更小时采用压缩格式，否则原样保存 → 按**保存文件大小**
+    做分区容量复核（因此原录像大于分区余量、但压缩后放得下时仍可入库）。
+    容量不足或落盘失败都不会在分区上留下半截文件。
+    """
     with db.lock():
         active = db.find_partition("active")
         if active is None:
@@ -102,45 +113,65 @@ def add_recording(filename: str, stream, declared_size: Optional[int] = None,
         pid = active["id"]
         mount = active["mount_path"]
         capacity = active["capacity"]
-        used = db.partition_used_bytes(pid)
 
-    if declared_size is not None and used + declared_size > capacity:
-        raise ServiceError(
-            f"分区 {pid} 剩余 {capacity - used} 字节，"
-            f"装不下 {declared_size} 字节的录像"
-        )
-
+    # 上传请求本身的大小仍受 Flask MAX_CONTENT_LENGTH 限制（原有限制不变）；
+    # 分区余量不再按声明大小前置拒绝——以压缩后保存文件能否放下为准。
     rid = db.new_id("rec")
+    spool_path = None
     try:
-        size, digest, relpath = storage.save_upload(
-            mount, rid, stream, declared_size, declared_sha256
-        )
-    except Exception as exc:  # 落盘失败：临时文件已在 storage 内清理
-        raise ServiceError(f"写入分区 {pid} 失败: {exc}") from exc
+        try:
+            spool_path, original_size, original_digest = storage.spool_upload(
+                stream, declared_size, declared_sha256
+            )
+        except Exception as exc:  # 暂存失败：暂存文件已在 storage 内清理
+            raise ServiceError(f"接收上传失败: {exc}") from exc
 
-    # 记账复核（防止超额）
-    with db.lock():
-        used_after = db.partition_used_bytes(pid) + size
-        if used_after > capacity:
-            try:
-                os.remove(storage.abs_path(mount, relpath))
-            except OSError:
-                pass
-            raise ServiceError(f"分区 {pid} 容量超限，已拒绝该录像")
-        db.insert_recording({
-            "id": rid,
-            "filename": filename,
-            "size": size,
-            "sha256": digest,
-            "retained": retained,
-            "source_partition": pid,
-            "current_partition": pid,
-            "relpath": relpath,
-        })
-        rec = dict(db.get_recording(rid))
-    db.log_event("info", "upload",
-                 f"录像 {filename}({rid}) 写入 {pid}，{size} 字节")
-    return rec
+        try:
+            relpath, stored_size, fmt, stored_digest, _ = storage.commit_upload(
+                spool_path, mount, rid, original_size, original_digest
+            )
+        except Exception as exc:
+            raise ServiceError(f"写入分区 {pid} 失败: {exc}") from exc
+
+        # 记账复核：按保存文件大小（压缩后）防止超额
+        with db.lock():
+            used_after = db.partition_used_bytes(pid) + stored_size
+            if used_after > capacity:
+                storage.remove_committed(mount, relpath)
+                raise ServiceError(
+                    f"分区 {pid} 剩余 {capacity - db.partition_used_bytes(pid)} 字节，"
+                    f"压缩后仍需 {stored_size} 字节，装不下该录像"
+                )
+            db.insert_recording({
+                "id": rid,
+                "filename": filename,
+                "size": original_size,
+                "stored_size": stored_size,
+                "storage_format": fmt,
+                "sha256": original_digest,
+                "stored_sha256": stored_digest,
+                "retained": retained,
+                "source_partition": pid,
+                "current_partition": pid,
+                "relpath": relpath,
+            })
+            rec = dict(db.get_recording(rid))
+        if fmt == "erv1":
+            db.log_event(
+                "info", "upload",
+                f"录像 {filename}({rid}) 分块压缩后写入 {pid}："
+                f"原始 {original_size} 字节 → 保存 {stored_size} 字节（erv1）"
+            )
+        else:
+            db.log_event(
+                "info", "upload",
+                f"录像 {filename}({rid}) 原样写入 {pid}（压缩无收益），"
+                f"{stored_size} 字节"
+            )
+        return rec
+    finally:
+        if spool_path is not None:
+            storage.remove_spool(spool_path)
 
 
 def set_retained(rid: str, retained: bool) -> dict:
@@ -244,20 +275,25 @@ def start_recycle(source_id: Optional[str] = None) -> dict:
             src = storage.abs_path(source["mount_path"], rec["relpath"])
             tmp = storage.staging_path(target["mount_path"], rid, sid)
             try:
-                # 搬入区容量预检
-                need = rec["size"]
+                # 搬入区容量预检：按保存文件大小（压缩后）计算
+                need = rec["stored_size"]
                 if storage.free_bytes(target["mount_path"], target["capacity"]) < need:
                     raise ServiceError(
                         f"搬入区 {tid} 空间不足，无法容纳 {rid}（需 {need} 字节）"
                     )
+                # 按保存形态原样复制（压缩录像保持 erv1，不重新压缩），
+                # 用存储文件自身的哈希校验复制完整性
                 storage.copy_with_verify(
-                    src, tmp, rec["size"], rec["sha256"]
+                    src, tmp, rec["stored_size"], rec["stored_sha256"]
                 )
                 new_rel = storage.commit_moved_file(target["mount_path"], rid, sid)
                 db.relocate_recording(rid, tid, new_rel)
                 moved.append(rid)
-                db.log_event("info", "move",
-                             f"留存片段 {rid} 已搬到 {tid}:{new_rel}，原链接已切换")
+                db.log_event(
+                    "info", "move",
+                    f"留存片段 {rid}（{rec['storage_format']}，"
+                    f"保存 {need} 字节）已搬到 {tid}:{new_rel}，原链接已切换"
+                )
             except Exception as exc:
                 # 清掉这次失败的半截临时文件；源文件与已提交的搬移均保持不动
                 try:
